@@ -7,16 +7,39 @@ import re
 import secrets
 import sqlite3
 import tempfile
+import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
-from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, session, url_for
-import psycopg
-from psycopg.rows import dict_row
+from flask import (
+    Flask,
+    abort,
+    flash,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 from werkzeug.security import check_password_hash, generate_password_hash
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FRONTEND_ROOT = os.path.join(PROJECT_ROOT, "frontend")
+LEGACY_DATABASE = os.path.join(PROJECT_ROOT, "instance", "campusbite.sqlite3")
+IS_VERCEL = os.environ.get("VERCEL") == "1"
+ADMIN_REGISTRATION_ID = os.environ.get("ADMIN_REGISTRATION_ID", "").strip()
+SECRET_KEY = os.environ.get("SECRET_KEY")
+if IS_VERCEL and not SECRET_KEY:
+    raise RuntimeError("Set SECRET_KEY in the deployment environment.")
+if IS_VERCEL and not re.fullmatch(r"[0-9]{8}", ADMIN_REGISTRATION_ID):
+    raise RuntimeError("Set ADMIN_REGISTRATION_ID to the 8-digit admin account ID.")
+
+DEFAULT_DATA_PATH = (
+    "/tmp/campusbite.json" if IS_VERCEL
+    else os.path.join(PROJECT_ROOT, "instance", "campusbite.json")
+)
 
 app = Flask(
     __name__,
@@ -24,306 +47,199 @@ app = Flask(
     static_folder=os.path.join(FRONTEND_ROOT, "static"),
     instance_path=os.path.join(PROJECT_ROOT, "instance"),
 )
-PICKUP_LOCATIONS = {
-    f"Building {building} - Ground Floor" for building in range(25, 39)
-}
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-IS_VERCEL = os.environ.get("VERCEL") == "1"
-SECRET_KEY = os.environ.get("SECRET_KEY")
-ADMIN_REGISTRATION_ID = os.environ.get("ADMIN_REGISTRATION_ID", "").strip()
-
-if IS_VERCEL and not SECRET_KEY:
-    raise RuntimeError("Set SECRET_KEY in the Vercel project environment variables.")
-if IS_VERCEL and not DATABASE_URL:
-    raise RuntimeError("Set DATABASE_URL to a Supabase PostgreSQL connection string.")
-if IS_VERCEL and not re.fullmatch(r"[0-9]{8}", ADMIN_REGISTRATION_ID):
-    raise RuntimeError("Set ADMIN_REGISTRATION_ID to the 8-digit admin account ID.")
-
 app.config.update(
     SECRET_KEY=SECRET_KEY or secrets.token_hex(32),
-    DATABASE=os.path.join(app.instance_path, "campusbite.sqlite3"),
-    DATABASE_URL=DATABASE_URL,
+    JSON_DATA_PATH=os.path.abspath(os.environ.get("JSON_DATA_PATH", DEFAULT_DATA_PATH)),
     ADMIN_REGISTRATION_ID=ADMIN_REGISTRATION_ID,
     ADMIN_SNAPSHOT_PATH=os.path.join(os.path.dirname(__file__), "dashboard_output.json"),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=IS_VERCEL,
 )
 
-
-class PostgresConnection:
-    def __init__(self, connection):
-        self.connection = connection
-
-    def execute(self, query, parameters=()):
-        return self.connection.execute(query.replace("?", "%s"), parameters)
-
-    def executemany(self, query, parameters):
-        return self.connection.executemany(query.replace("?", "%s"), parameters)
-
-    def commit(self):
-        self.connection.commit()
-
-    def rollback(self):
-        self.connection.rollback()
-
-    def close(self):
-        self.connection.close()
-
-    def __enter__(self):
-        self.connection.__enter__()
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        return self.connection.__exit__(exc_type, exc_value, traceback)
+PICKUP_LOCATIONS = {
+    f"Building {building} - Ground Floor" for building in range(25, 39)
+}
+STORE_LOCK = threading.RLock()
+STORE_LISTS = ("users", "login_attempts", "login_events", "carts", "orders")
+NEXT_ID_KEYS = {
+    "users": "users",
+    "login_attempts": "login_attempts",
+    "login_events": "login_events",
+    "carts": "carts",
+    "orders": "orders",
+}
 
 
-def get_db():
-    if "db" not in g:
-        if app.config["DATABASE_URL"]:
-            connection = psycopg.connect(
-                app.config["DATABASE_URL"],
-                row_factory=dict_row,
-                prepare_threshold=None,
-            )
-            g.db = PostgresConnection(connection)
-        else:
-            g.db = sqlite3.connect(app.config["DATABASE"])
-            g.db.row_factory = sqlite3.Row
-            g.db.execute("PRAGMA foreign_keys = ON")
-    return g.db
+def empty_store():
+    return {
+        "version": 1,
+        "next_ids": {key: 1 for key in NEXT_ID_KEYS},
+        "users": [],
+        "login_attempts": [],
+        "login_events": [],
+        "carts": [],
+        "orders": [],
+    }
 
 
-def init_db():
-    if app.config["DATABASE_URL"]:
-        with get_postgres_connection() as db:
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id BIGSERIAL PRIMARY KEY,
-                    registration_id TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL
-                )
-                """
-            )
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS login_attempts (
-                    id BIGSERIAL PRIMARY KEY,
-                    registration_id TEXT NOT NULL,
-                    remote_addr TEXT NOT NULL,
-                    attempted_at BIGINT NOT NULL
-                )
-                """
-            )
-            db.execute(
-                """
-                CREATE INDEX IF NOT EXISTS login_attempts_lookup
-                ON login_attempts (registration_id, remote_addr, attempted_at)
-                """
-            )
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS login_events (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id BIGINT NOT NULL REFERENCES users(id),
-                    logged_in_at BIGINT NOT NULL
-                )
-                """
-            )
-            db.execute(
-                """
-                CREATE INDEX IF NOT EXISTS login_events_recent
-                ON login_events (logged_in_at DESC)
-                """
-            )
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS carts (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id BIGINT NOT NULL UNIQUE REFERENCES users(id),
-                    updated_at BIGINT NOT NULL,
-                    pickup_location TEXT NOT NULL DEFAULT ''
-                )
-                """
-            )
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS cart_items (
-                    id BIGSERIAL PRIMARY KEY,
-                    cart_id BIGINT NOT NULL REFERENCES carts(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    base_price DOUBLE PRECISION NOT NULL,
-                    portion TEXT NOT NULL CHECK (portion IN ('full', 'half')),
-                    quantity INTEGER NOT NULL CHECK (quantity > 0),
-                    UNIQUE (cart_id, name, portion)
-                )
-                """
-            )
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS orders (
-                    id BIGSERIAL PRIMARY KEY,
-                    user_id BIGINT NOT NULL REFERENCES users(id),
-                    pickup_location TEXT NOT NULL,
-                    total DOUBLE PRECISION NOT NULL,
-                    created_at BIGINT NOT NULL
-                )
-                """
-            )
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS order_items (
-                    id BIGSERIAL PRIMARY KEY,
-                    order_id BIGINT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    base_price DOUBLE PRECISION NOT NULL,
-                    portion TEXT NOT NULL CHECK (portion IN ('full', 'half')),
-                    quantity INTEGER NOT NULL CHECK (quantity > 0)
-                )
-                """
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS orders_recent ON orders (created_at DESC)"
-            )
-        return
+def atomic_write_json(path, payload):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=directory,
+            prefix=".campusbite.",
+            suffix=".tmp",
+            delete=False,
+        ) as output:
+            temporary_path = output.name
+            json.dump(payload, output, ensure_ascii=False, indent=2, allow_nan=False)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
 
-    os.makedirs(app.instance_path, exist_ok=True)
-    with sqlite3.connect(app.config["DATABASE"]) as db:
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY,
-                registration_id TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL
-            )
-            """
+
+def table_exists(db, table_name):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone() is not None
+
+
+def migrate_legacy_sqlite(path):
+    store = empty_store()
+    if not os.path.isfile(path):
+        return store
+
+    with sqlite3.connect(path) as db:
+        db.row_factory = sqlite3.Row
+        if not table_exists(db, "users"):
+            return store
+
+        for table in STORE_LISTS:
+            if table_exists(db, table):
+                store[table] = [
+                    dict(row) for row in db.execute(f"SELECT * FROM {table}")
+                ]
+
+        cart_columns = (
+            {row["name"] for row in db.execute("PRAGMA table_info(carts)")}
+            if table_exists(db, "carts")
+            else set()
         )
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS login_attempts (
-                id INTEGER PRIMARY KEY,
-                registration_id TEXT NOT NULL,
-                remote_addr TEXT NOT NULL,
-                attempted_at INTEGER NOT NULL
-            )
-            """
-        )
-        db.execute(
-            """
-            CREATE INDEX IF NOT EXISTS login_attempts_lookup
-            ON login_attempts (registration_id, remote_addr, attempted_at)
-            """
-        )
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS login_events (
-                id INTEGER PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id),
-                logged_in_at INTEGER NOT NULL
-            )
-            """
-        )
-        db.execute(
-            """
-            CREATE INDEX IF NOT EXISTS login_events_recent
-            ON login_events (logged_in_at DESC)
-            """
-        )
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS carts (
-                id INTEGER PRIMARY KEY,
-                user_id INTEGER NOT NULL UNIQUE REFERENCES users(id),
-                updated_at INTEGER NOT NULL,
-                pickup_location TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
-        cart_columns = {
-            column[1] for column in db.execute("PRAGMA table_info(carts)")
-        }
-        if "pickup_location" not in cart_columns:
-            db.execute(
-                "ALTER TABLE carts ADD COLUMN pickup_location TEXT NOT NULL DEFAULT ''"
-            )
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cart_items (
-                id INTEGER PRIMARY KEY,
-                cart_id INTEGER NOT NULL REFERENCES carts(id) ON DELETE CASCADE,
-                name TEXT NOT NULL,
-                category TEXT NOT NULL,
-                base_price REAL NOT NULL,
-                portion TEXT NOT NULL CHECK (portion IN ('full', 'half')),
-                quantity INTEGER NOT NULL CHECK (quantity > 0),
-                UNIQUE (cart_id, name, portion)
-            )
-            """
-        )
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS orders (
-                id INTEGER PRIMARY KEY,
-                user_id INTEGER NOT NULL REFERENCES users(id),
-                pickup_location TEXT NOT NULL,
-                total REAL NOT NULL,
-                created_at INTEGER NOT NULL
-            )
-            """
-        )
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS order_items (
-                id INTEGER PRIMARY KEY,
-                order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-                name TEXT NOT NULL,
-                category TEXT NOT NULL,
-                base_price REAL NOT NULL,
-                portion TEXT NOT NULL CHECK (portion IN ('full', 'half')),
-                quantity INTEGER NOT NULL CHECK (quantity > 0)
-            )
-            """
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS orders_recent ON orders (created_at DESC)"
-        )
+        carts_by_id = {cart["id"]: cart for cart in store["carts"]}
+        for cart in store["carts"]:
+            cart["items"] = []
+            if "pickup_location" not in cart_columns:
+                cart["pickup_location"] = ""
+
+        if table_exists(db, "cart_items"):
+            for row in db.execute("SELECT * FROM cart_items ORDER BY id"):
+                cart = carts_by_id.get(row["cart_id"])
+                if cart is not None:
+                    cart["items"].append({
+                        "name": row["name"],
+                        "category": row["category"],
+                        "base_price": row["base_price"],
+                        "portion": row["portion"],
+                        "quantity": row["quantity"],
+                    })
+
+        orders_by_id = {order["id"]: order for order in store["orders"]}
+        for order in store["orders"]:
+            order["items"] = []
+        if table_exists(db, "order_items"):
+            for row in db.execute("SELECT * FROM order_items ORDER BY id"):
+                order = orders_by_id.get(row["order_id"])
+                if order is not None:
+                    order["items"].append({
+                        "name": row["name"],
+                        "category": row["category"],
+                        "base_price": row["base_price"],
+                        "portion": row["portion"],
+                        "quantity": row["quantity"],
+                    })
+
+    for collection, key in NEXT_ID_KEYS.items():
+        store["next_ids"][key] = max(
+            (int(row["id"]) for row in store[collection]), default=0
+        ) + 1
+    return store
 
 
-def get_postgres_connection():
-    connection = psycopg.connect(
-        app.config["DATABASE_URL"],
-        row_factory=dict_row,
-        prepare_threshold=None,
+def validate_store(store):
+    if not isinstance(store, dict) or store.get("version") != 1:
+        raise ValueError("JSON store has an unsupported or invalid version.")
+    if not isinstance(store.get("next_ids"), dict):
+        raise ValueError("JSON store is missing its next_ids object.")
+    for collection in STORE_LISTS:
+        if not isinstance(store.get(collection), list):
+            raise ValueError(f"JSON store field {collection!r} must be a list.")
+    for key in NEXT_ID_KEYS:
+        if not isinstance(store["next_ids"].get(key), int):
+            raise ValueError(f"JSON store next_ids.{key} must be an integer.")
+    return store
+
+
+def initialize_store():
+    path = app.config["JSON_DATA_PATH"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with STORE_LOCK:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as source:
+                validate_store(json.load(source))
+            return
+        store = migrate_legacy_sqlite(LEGACY_DATABASE)
+        atomic_write_json(path, store)
+
+
+def read_store():
+    with STORE_LOCK:
+        with open(app.config["JSON_DATA_PATH"], encoding="utf-8") as source:
+            return validate_store(json.load(source))
+
+
+def update_store(update):
+    with STORE_LOCK:
+        with open(app.config["JSON_DATA_PATH"], encoding="utf-8") as source:
+            store = validate_store(json.load(source))
+        result = update(store)
+        atomic_write_json(app.config["JSON_DATA_PATH"], store)
+        return result
+
+
+def next_id(store, collection):
+    key = NEXT_ID_KEYS[collection]
+    value = store["next_ids"][key]
+    store["next_ids"][key] += 1
+    return value
+
+
+def get_user_by_id(store, user_id):
+    return next(
+        (user for user in store["users"] if user["id"] == user_id),
+        None,
     )
-    return PostgresConnection(connection)
+
+
+def get_current_user():
+    user = get_user_by_id(read_store(), session.get("user_id"))
+    if user is None:
+        session.clear()
+        return None
+    return user
 
 
 def format_local_timestamp(timestamp):
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def get_daily_order_totals(db, start_timestamp):
-    daily_totals = {}
-    for row in db.execute(
-        "SELECT created_at, total FROM orders WHERE created_at >= ?",
-        (start_timestamp,),
-    ).fetchall():
-        order_day = datetime.fromtimestamp(row["created_at"]).date().isoformat()
-        totals = daily_totals.setdefault(
-            order_day, {"order_count": 0, "revenue": 0.0}
-        )
-        totals["order_count"] += 1
-        totals["revenue"] += float(row["total"])
-    return daily_totals
-
-
-@app.teardown_appcontext
-def close_db(_error=None):
-    db = g.pop("db", None)
-    if db is not None:
-        db.close()
 
 
 def csrf_token():
@@ -340,26 +256,26 @@ def require_csrf_token():
 
 
 def render_auth(mode, error=None, registration_id=""):
+    captcha_question = None
+    if mode == "login":
+        left, right = secrets.randbelow(9) + 1, secrets.randbelow(9) + 1
+        session["captcha_answer"] = str(left + right)
+        captcha_question = f"{left} + {right}"
     return render_template(
         "auth.html",
         mode=mode,
         error=error,
         registration_id=registration_id,
         csrf_token=csrf_token(),
+        captcha_question=captcha_question,
     )
 
 
 def login_required(view):
     @functools.wraps(view)
     def wrapped_view(**kwargs):
-        if "user_id" not in session:
-            return redirect(url_for("login"))
-        user = get_db().execute(
-            "SELECT registration_id FROM users WHERE id = ?",
-            (session["user_id"],),
-        ).fetchone()
+        user = get_current_user()
         if user is None:
-            session.clear()
             return redirect(url_for("login"))
         g.registration_id = user["registration_id"]
         return view(**kwargs)
@@ -367,34 +283,44 @@ def login_required(view):
     return wrapped_view
 
 
-def login_is_rate_limited(registration_id, remote_addr, now):
-    attempts = get_db().execute(
-        """
-        SELECT COUNT(*) AS count FROM login_attempts
-        WHERE registration_id = ? AND remote_addr = ? AND attempted_at > ?
-        """,
-        (registration_id, remote_addr, now - 600),
-    ).fetchone()["count"]
-    return attempts >= 5
-
-
 def is_admin(registration_id):
-    admin_registration_id = app.config["ADMIN_REGISTRATION_ID"]
+    admin_id = app.config["ADMIN_REGISTRATION_ID"]
     return bool(
-        re.fullmatch(r"[0-9]{8}", admin_registration_id)
-        and hmac.compare_digest(registration_id, admin_registration_id)
+        re.fullmatch(r"[0-9]{8}", admin_id)
+        and hmac.compare_digest(registration_id, admin_id)
     )
+
+
+def login_is_rate_limited(store, registration_id, remote_addr, now):
+    cutoff = now - 600
+    return sum(
+        1 for attempt in store["login_attempts"]
+        if attempt["registration_id"] == registration_id
+        and attempt["remote_addr"] == remote_addr
+        and attempt["attempted_at"] > cutoff
+    ) >= 5
+
+
+def record_failed_login(store, registration_id, remote_addr, now):
+    store["login_attempts"] = [
+        attempt for attempt in store["login_attempts"]
+        if attempt["attempted_at"] >= now - 86400
+    ]
+    store["login_attempts"].append({
+        "id": next_id(store, "login_attempts"),
+        "registration_id": registration_id,
+        "remote_addr": remote_addr,
+        "attempted_at": now,
+    })
 
 
 def parse_cart_items(payload):
     if not isinstance(payload, list) or len(payload) > 100:
         raise ValueError("Cart can contain at most 100 item rows.")
-
     items_by_key = {}
     for item in payload:
         if not isinstance(item, dict):
             raise ValueError("Cart item has an invalid format.")
-
         name = item.get("name")
         category = item.get("category")
         portion = item.get("portion")
@@ -412,7 +338,6 @@ def parse_cart_items(payload):
             raise ValueError("Item price must be greater than ₹0 and at most ₹100,000.")
         if isinstance(quantity, bool) or not isinstance(quantity, int) or not 1 <= quantity <= 99:
             raise ValueError("Item quantity must be between 1 and 99.")
-
         key = (name.strip(), portion)
         if key in items_by_key:
             raise ValueError("Cart contains a duplicate item row.")
@@ -423,7 +348,6 @@ def parse_cart_items(payload):
             "portion": portion,
             "quantity": quantity,
         }
-
     return list(items_by_key.values())
 
 
@@ -438,10 +362,154 @@ def item_total(item):
 def authenticated_json_body():
     if not request.is_json:
         return None, (jsonify(error="Send the request as JSON."), 415)
-    payload = request.get_json()
+    payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return None, (jsonify(error="Request body must be a JSON object."), 400)
     return payload, None
+
+
+def admin_summary():
+    store = read_store()
+    users_by_id = {user["id"]: user for user in store["users"]}
+    orders = sorted(
+        store["orders"],
+        key=lambda order: (order["created_at"], order["id"]),
+        reverse=True,
+    )
+    login_events = sorted(
+        store["login_events"],
+        key=lambda event: (event["logged_in_at"], event["id"]),
+        reverse=True,
+    )
+    active_carts = []
+    for cart in sorted(
+        store["carts"], key=lambda item: (item["updated_at"], item["id"]), reverse=True
+    ):
+        if not cart["items"]:
+            continue
+        user = users_by_id.get(cart["user_id"])
+        if user is None:
+            continue
+        cart_items = []
+        cart_total = 0.0
+        for item in cart["items"]:
+            unit_price = item_unit_price(item)
+            line_total = round(unit_price * item["quantity"], 2)
+            cart_total += line_total
+            cart_items.append({
+                "name": item["name"],
+                "category": item["category"],
+                "portion": item["portion"],
+                "quantity": item["quantity"],
+                "unit_price": round(unit_price, 2),
+                "line_total": line_total,
+            })
+        active_carts.append({
+            "registration_id": user["registration_id"],
+            "pickup_location": cart["pickup_location"],
+            "updated_at": format_local_timestamp(cart["updated_at"]),
+            "items": cart_items,
+            "total": round(cart_total, 2),
+        })
+
+    recent_orders = []
+    for order in orders:
+        user = users_by_id.get(order["user_id"])
+        if user is None:
+            continue
+        recent_orders.append({
+            "id": order["id"],
+            "registration_id": user["registration_id"],
+            "pickup_location": order["pickup_location"],
+            "total": round(order["total"], 2),
+            "created_at": format_local_timestamp(order["created_at"]),
+            "items": [
+                {
+                    "name": item["name"],
+                    "category": item["category"],
+                    "portion": item["portion"],
+                    "quantity": item["quantity"],
+                    "base_price": round(item["base_price"], 2),
+                }
+                for item in order["items"]
+            ],
+        })
+
+    now = datetime.now().astimezone()
+    chart_start = now.date() - timedelta(days=6)
+    daily = {}
+    for order in store["orders"]:
+        order_date = datetime.fromtimestamp(order["created_at"]).date()
+        if order_date < chart_start or order_date > now.date():
+            continue
+        bucket = daily.setdefault(order_date.isoformat(), {"orders": 0, "revenue": 0.0})
+        bucket["orders"] += 1
+        bucket["revenue"] += order["total"]
+    last_seven_days = []
+    chart_days = []
+    for offset in range(7):
+        day = chart_start + timedelta(days=offset)
+        bucket = daily.get(day.isoformat(), {"orders": 0, "revenue": 0.0})
+        revenue = round(bucket["revenue"], 2)
+        last_seven_days.append({
+            "date": day.isoformat(),
+            "label": day.strftime("%a"),
+            "orders": bucket["orders"],
+            "order_value": revenue,
+        })
+        chart_days.append({
+            "date": day.isoformat(),
+            "label": day.strftime("%a"),
+            "orders": bucket["orders"],
+            "revenue": revenue,
+        })
+    max_orders = max((day["orders"] for day in chart_days), default=0)
+    max_revenue = max((day["revenue"] for day in chart_days), default=0)
+    for day in chart_days:
+        day["orders_height"] = round(day["orders"] / max_orders * 100) if max_orders else 0
+        day["revenue_height"] = round(day["revenue"] / max_revenue * 100) if max_revenue else 0
+
+    recent_sign_ins = []
+    for event in login_events[:30]:
+        user = users_by_id.get(event["user_id"])
+        if user is not None:
+            recent_sign_ins.append({
+                "registration_id": user["registration_id"],
+                "signed_in_at": format_local_timestamp(event["logged_in_at"]),
+            })
+
+    revenue = round(sum(order["total"] for order in store["orders"]), 2)
+    stats = {
+        "user_count": len(store["users"]),
+        "login_count": len(store["login_events"]),
+        "logged_in_users": len({event["user_id"] for event in store["login_events"]}),
+        "order_count": len(store["orders"]),
+        "active_cart_count": sum(bool(cart["items"]) for cart in store["carts"]),
+        "revenue": revenue,
+    }
+    payload = {
+        "generated_at": now.isoformat(timespec="seconds"),
+        "totals": {
+            "registered_accounts": stats["user_count"],
+            "successful_sign_ins": stats["login_count"],
+            "unique_signed_in_users": stats["logged_in_users"],
+            "total_orders": stats["order_count"],
+            "active_carts": stats["active_cart_count"],
+            "all_time_order_value": revenue,
+        },
+        "last_7_days": last_seven_days,
+        "active_carts": active_carts[:100],
+        "recent_orders": recent_orders,
+        "recent_sign_ins": recent_sign_ins,
+    }
+    return {
+        "stats": stats,
+        "chart_days": chart_days,
+        "active_carts": active_carts[:100],
+        "orders": recent_orders,
+        "logins": recent_sign_ins,
+        "payload": payload,
+    }
 
 
 @app.route("/")
@@ -460,135 +528,18 @@ def home():
 def admin_dashboard():
     if not is_admin(g.registration_id):
         abort(403)
-
-    db = get_db()
-    stats = db.execute(
-        """
-        SELECT
-            (SELECT COUNT(*) FROM users) AS user_count,
-            (SELECT COUNT(*) FROM login_events) AS login_count,
-            (SELECT COUNT(DISTINCT user_id) FROM login_events) AS logged_in_users,
-            (SELECT COUNT(*) FROM orders) AS order_count,
-            (SELECT COUNT(*) FROM carts c
-             WHERE EXISTS (SELECT 1 FROM cart_items ci WHERE ci.cart_id = c.id))
-                AS active_cart_count,
-            (SELECT COALESCE(SUM(total), 0) FROM orders) AS revenue
-        """
-    ).fetchone()
-
-    today = date.today()
-    chart_start = today - timedelta(days=6)
-    start_timestamp = int(datetime.combine(chart_start, datetime.min.time()).timestamp())
-    daily_by_date = get_daily_order_totals(db, start_timestamp)
-    chart_days = []
-    for day_offset in range(7):
-        chart_date = chart_start + timedelta(days=day_offset)
-        row = daily_by_date.get(chart_date.isoformat())
-        chart_days.append({
-            "label": chart_date.strftime("%a"),
-            "date": chart_date.strftime("%b %d"),
-            "orders": row["order_count"] if row else 0,
-            "revenue": round(row["revenue"], 2) if row else 0,
-        })
-    max_daily_orders = max((day["orders"] for day in chart_days), default=0)
-    max_daily_revenue = max((day["revenue"] for day in chart_days), default=0)
+    summary = admin_summary()
+    stats = summary["stats"]
+    chart_days = summary["chart_days"]
     for day in chart_days:
-        day["orders_height"] = (
-            round(day["orders"] / max_daily_orders * 100) if max_daily_orders else 0
-        )
-        day["revenue_height"] = (
-            round(day["revenue"] / max_daily_revenue * 100) if max_daily_revenue else 0
-        )
-
-    logins = db.execute(
-        """
-        SELECT u.registration_id,
-               le.logged_in_at
-        FROM login_events le
-        JOIN users u ON u.id = le.user_id
-        ORDER BY le.logged_in_at DESC, le.id DESC
-        LIMIT 30
-        """
-    ).fetchall()
-    logins = [
-        {**dict(row), "logged_in_at": format_local_timestamp(row["logged_in_at"])}
-        for row in logins
-    ]
-
-    carts = db.execute(
-        """
-        SELECT c.id, u.registration_id, c.pickup_location,
-               c.updated_at
-        FROM carts c
-        JOIN users u ON u.id = c.user_id
-        WHERE EXISTS (SELECT 1 FROM cart_items ci WHERE ci.cart_id = c.id)
-        ORDER BY c.updated_at DESC
-        LIMIT 100
-        """
-    ).fetchall()
-    carts = [
-        {**dict(row), "updated_at": format_local_timestamp(row["updated_at"])}
-        for row in carts
-    ]
-    cart_items_by_id = {}
-    if carts:
-        cart_ids = [cart["id"] for cart in carts]
-        placeholders = ",".join("?" for _ in cart_ids)
-        for item in db.execute(
-            f"""
-            SELECT cart_id, name, category, base_price, portion, quantity
-            FROM cart_items
-            WHERE cart_id IN ({placeholders})
-            ORDER BY name
-            """,
-            cart_ids,
-        ).fetchall():
-            cart_items_by_id.setdefault(item["cart_id"], []).append(dict(item))
-    active_carts = [
-        {**dict(cart), "items": cart_items_by_id.get(cart["id"], [])}
-        for cart in carts
-    ]
-
-    orders = db.execute(
-        """
-        SELECT o.id, u.registration_id, o.pickup_location, o.total,
-               o.created_at
-        FROM orders o
-        JOIN users u ON u.id = o.user_id
-        ORDER BY o.created_at DESC, o.id DESC
-        LIMIT 100
-        """
-    ).fetchall()
-    orders = [
-        {**dict(row), "created_at": format_local_timestamp(row["created_at"])}
-        for row in orders
-    ]
-    order_items_by_id = {}
-    if orders:
-        order_ids = [order["id"] for order in orders]
-        placeholders = ",".join("?" for _ in order_ids)
-        for item in db.execute(
-            f"""
-            SELECT order_id, name, category, base_price, portion, quantity
-            FROM order_items
-            WHERE order_id IN ({placeholders})
-            ORDER BY name
-            """,
-            order_ids,
-        ).fetchall():
-            order_items_by_id.setdefault(item["order_id"], []).append(dict(item))
-    recent_orders = [
-        {**dict(order), "items": order_items_by_id.get(order["id"], [])}
-        for order in orders
-    ]
-
+        day["date"] = datetime.strptime(day["date"], "%Y-%m-%d").strftime("%b %d")
     return render_template(
         "admin.html",
         stats=stats,
         chart_days=chart_days,
-        logins=logins,
-        active_carts=active_carts,
-        orders=recent_orders,
+        active_carts=summary["active_carts"],
+        orders=summary["orders"],
+        logins=summary["logins"],
         admin_registration_id=g.registration_id,
         csrf_token=csrf_token(),
     )
@@ -596,210 +547,40 @@ def admin_dashboard():
 
 @app.route("/api/admin/summary")
 def admin_summary_api():
-    if "user_id" not in session:
-        return jsonify(error="Admin login required. Sign in, then open this API URL."), 401
-
-    user = get_db().execute(
-        "SELECT registration_id FROM users WHERE id = ?",
-        (session["user_id"],),
-    ).fetchone()
+    user = get_current_user()
     if user is None:
-        session.clear()
-        return jsonify(error="Your session expired. Sign in again."), 401
+        return jsonify(error="Admin login required. Sign in, then open this API URL."), 401
     if not is_admin(user["registration_id"]):
         return jsonify(error="Admin access required."), 403
-
-    db = get_db()
-    totals = db.execute(
-        """
-        SELECT
-            (SELECT COUNT(*) FROM users) AS registered_accounts,
-            (SELECT COUNT(*) FROM login_events) AS successful_sign_ins,
-            (SELECT COUNT(DISTINCT user_id) FROM login_events) AS unique_signed_in_users,
-            (SELECT COUNT(*) FROM orders) AS total_orders,
-            (SELECT COUNT(*) FROM carts c
-             WHERE EXISTS (SELECT 1 FROM cart_items ci WHERE ci.cart_id = c.id))
-                AS active_carts,
-            (SELECT COALESCE(SUM(total), 0) FROM orders) AS all_time_order_value
-        """
-    ).fetchone()
-
-    today = date.today()
-    chart_start = today - timedelta(days=6)
-    start_timestamp = int(datetime.combine(chart_start, datetime.min.time()).timestamp())
-    daily_by_date = get_daily_order_totals(db, start_timestamp)
-    last_seven_days = []
-    for day_offset in range(7):
-        chart_date = chart_start + timedelta(days=day_offset)
-        row = daily_by_date.get(chart_date.isoformat())
-        last_seven_days.append({
-            "date": chart_date.isoformat(),
-            "label": chart_date.strftime("%a"),
-            "orders": row["order_count"] if row else 0,
-            "order_value": round(row["revenue"], 2) if row else 0,
-        })
-
-    cart_rows = db.execute(
-        """
-        SELECT c.id, u.registration_id, c.pickup_location,
-               c.updated_at,
-               ci.name, ci.category, ci.base_price, ci.portion, ci.quantity
-        FROM carts c
-        JOIN users u ON u.id = c.user_id
-        JOIN cart_items ci ON ci.cart_id = c.id
-        ORDER BY c.updated_at DESC, ci.name
-        """
-    ).fetchall()
-    active_carts = {}
-    for row in cart_rows:
-        cart = active_carts.setdefault(row["id"], {
-            "registration_id": row["registration_id"],
-            "pickup_location": row["pickup_location"],
-            "updated_at": format_local_timestamp(row["updated_at"]),
-            "items": [],
-            "total": 0,
-        })
-        unit_price = row["base_price"] / 2 if row["portion"] == "half" else row["base_price"]
-        line_total = round(unit_price * row["quantity"], 2)
-        cart["items"].append({
-            "name": row["name"],
-            "category": row["category"],
-            "portion": row["portion"],
-            "quantity": row["quantity"],
-            "unit_price": round(unit_price, 2),
-            "line_total": line_total,
-        })
-        cart["total"] = round(cart["total"] + line_total, 2)
-
-    order_rows = db.execute(
-        """
-        WITH recent AS (
-            SELECT o.id, u.registration_id, o.pickup_location, o.total,
-                   o.created_at
-            FROM orders o
-            JOIN users u ON u.id = o.user_id
-            ORDER BY o.created_at DESC, o.id DESC
-            LIMIT 100
-        )
-        SELECT recent.id, recent.registration_id, recent.pickup_location,
-               recent.total, recent.created_at,
-               oi.name, oi.category, oi.portion, oi.quantity, oi.base_price
-        FROM recent
-        LEFT JOIN order_items oi ON oi.order_id = recent.id
-        ORDER BY recent.created_at DESC, recent.id DESC, oi.name
-        """
-    ).fetchall()
-    recent_orders = {}
-    for row in order_rows:
-        order = recent_orders.setdefault(row["id"], {
-            "id": row["id"],
-            "registration_id": row["registration_id"],
-            "pickup_location": row["pickup_location"],
-            "total": round(row["total"], 2),
-            "created_at": format_local_timestamp(row["created_at"]),
-            "items": [],
-        })
-        if row["name"] is not None:
-            order["items"].append({
-                "name": row["name"],
-                "category": row["category"],
-                "portion": row["portion"],
-                "quantity": row["quantity"],
-                "base_price": round(row["base_price"], 2),
-            })
-
-    recent_sign_ins = [
-        {
-            "registration_id": row["registration_id"],
-            "signed_in_at": format_local_timestamp(row["signed_in_at"]),
-        }
-        for row in db.execute(
-            """
-            SELECT u.registration_id,
-                   le.logged_in_at AS signed_in_at
-            FROM login_events le
-            JOIN users u ON u.id = le.user_id
-            ORDER BY le.logged_in_at DESC, le.id DESC
-            LIMIT 30
-            """
-        ).fetchall()
-    ]
-
-    payload = {
-        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "totals": {key: value for key, value in dict(totals).items()},
-        "last_7_days": last_seven_days,
-        "active_carts": list(active_carts.values()),
-        "recent_orders": list(recent_orders.values()),
-        "recent_sign_ins": recent_sign_ins,
-    }
-
-    if not app.config["DATABASE_URL"]:
-        snapshot_path = app.config["ADMIN_SNAPSHOT_PATH"]
-        snapshot_dir = os.path.dirname(snapshot_path)
-        temporary_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=snapshot_dir,
-                prefix=".dashboard_output.",
-                suffix=".tmp",
-                delete=False,
-            ) as snapshot_file:
-                temporary_path = snapshot_file.name
-                json.dump(
-                    payload,
-                    snapshot_file,
-                    ensure_ascii=False,
-                    indent=2,
-                    allow_nan=False,
-                )
-                snapshot_file.write("\n")
-            os.replace(temporary_path, snapshot_path)
-        except OSError:
-            app.logger.exception("Unable to write the admin dashboard JSON snapshot")
-            if temporary_path and os.path.exists(temporary_path):
-                try:
-                    os.unlink(temporary_path)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    app.logger.exception(
-                        "Unable to remove the temporary dashboard JSON file"
-                    )
-            return (
-                jsonify(
-                    error="Could not save backend/dashboard_output.json. "
-                    "Check folder permissions."
-                ),
-                500,
-            )
-
+    payload = admin_summary()["payload"]
+    try:
+        atomic_write_json(app.config["ADMIN_SNAPSHOT_PATH"], payload)
+    except OSError:
+        app.logger.exception("Unable to write the admin dashboard JSON snapshot")
+        return jsonify(error="Could not save backend/dashboard_output.json. Check folder permissions."), 500
     return jsonify(payload)
 
 
 @app.route("/api/cart", methods=["GET", "POST"])
 @login_required
 def user_cart():
-    db = get_db()
+    user_id = session["user_id"]
+    store = read_store()
+    cart = next((item for item in store["carts"] if item["user_id"] == user_id), None)
     if request.method == "GET":
-        cart = db.execute(
-            "SELECT id, pickup_location FROM carts WHERE user_id = ?",
-            (session["user_id"],)
-        ).fetchone()
-        if cart is None:
-            return jsonify(items=[], pickup_location="")
-        items = db.execute(
-            """
-            SELECT name, category, base_price AS price, portion, quantity
-            FROM cart_items
-            WHERE cart_id = ?
-            ORDER BY id
-            """,
-            (cart["id"],),
-        ).fetchall()
-        return jsonify(items=[dict(item) for item in items], pickup_location=cart["pickup_location"])
+        return jsonify(
+            items=[
+                {
+                    "name": item["name"],
+                    "category": item["category"],
+                    "price": item["base_price"],
+                    "portion": item["portion"],
+                    "quantity": item["quantity"],
+                }
+                for item in (cart["items"] if cart else [])
+            ],
+            pickup_location=cart["pickup_location"] if cart else "",
+        )
 
     require_csrf_token()
     payload, error = authenticated_json_body()
@@ -816,38 +597,20 @@ def user_cart():
         return jsonify(error="Select a valid canteen pickup location."), 400
 
     now = int(time.time())
-    with db:
-        cart = db.execute(
-            "SELECT id FROM carts WHERE user_id = ?", (session["user_id"],)
-        ).fetchone()
-        if cart is None:
-            cursor = db.execute(
-                """
-                INSERT INTO carts (user_id, updated_at, pickup_location)
-                VALUES (?, ?, ?) RETURNING id
-                """,
-                (session["user_id"], now, pickup_location),
-            )
-            cart_id = cursor.fetchone()["id"]
+    def save_cart(data):
+        existing = next((item for item in data["carts"] if item["user_id"] == user_id), None)
+        if existing is None:
+            existing = {
+                "id": next_id(data, "carts"),
+                "user_id": user_id,
+                "updated_at": now,
+                "pickup_location": pickup_location,
+                "items": items,
+            }
+            data["carts"].append(existing)
         else:
-            cart_id = cart["id"]
-            db.execute(
-                "UPDATE carts SET updated_at = ?, pickup_location = ? WHERE id = ?",
-                (now, pickup_location, cart_id),
-            )
-            db.execute("DELETE FROM cart_items WHERE cart_id = ?", (cart_id,))
-        db.executemany(
-            """
-            INSERT INTO cart_items
-            (cart_id, name, category, base_price, portion, quantity)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (cart_id, item["name"], item["category"], item["base_price"],
-                 item["portion"], item["quantity"])
-                for item in items
-            ],
-        )
+            existing.update(updated_at=now, pickup_location=pickup_location, items=items)
+    update_store(save_cart)
     return jsonify(ok=True, item_count=sum(item["quantity"] for item in items))
 
 
@@ -858,49 +621,34 @@ def create_order():
     payload, error = authenticated_json_body()
     if error:
         return error
-
     try:
         items = parse_cart_items(payload.get("items"))
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     if not items:
         return jsonify(error="Add at least one item before placing an order."), 400
-
     pickup_location = payload.get("pickup_location")
     if not isinstance(pickup_location, str) or pickup_location not in PICKUP_LOCATIONS:
         return jsonify(error="Select a valid canteen pickup location."), 400
 
     total = round(sum(item_total(item) for item in items), 2)
     now = int(time.time())
-    db = get_db()
-    with db:
-        cursor = db.execute(
-            """
-            INSERT INTO orders (user_id, pickup_location, total, created_at)
-            VALUES (?, ?, ?, ?) RETURNING id
-            """,
-            (session["user_id"], pickup_location, total, now),
-        )
-        order_id = cursor.fetchone()["id"]
-        db.executemany(
-            """
-            INSERT INTO order_items
-            (order_id, name, category, base_price, portion, quantity)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (order_id, item["name"], item["category"], item["base_price"],
-                 item["portion"], item["quantity"])
-                for item in items
-            ],
-        )
-        cart = db.execute(
-            "SELECT id FROM carts WHERE user_id = ?", (session["user_id"],)
-        ).fetchone()
+    user_id = session["user_id"]
+    def place_order(data):
+        order_id = next_id(data, "orders")
+        data["orders"].append({
+            "id": order_id,
+            "user_id": user_id,
+            "pickup_location": pickup_location,
+            "total": total,
+            "created_at": now,
+            "items": items,
+        })
+        cart = next((item for item in data["carts"] if item["user_id"] == user_id), None)
         if cart is not None:
-            db.execute("DELETE FROM cart_items WHERE cart_id = ?", (cart["id"],))
-            db.execute("UPDATE carts SET updated_at = ? WHERE id = ?", (now, cart["id"]))
-
+            cart.update(updated_at=now, items=[])
+        return order_id
+    order_id = update_store(place_order)
     return jsonify(ok=True, order_id=order_id, total=total), 201
 
 
@@ -908,14 +656,12 @@ def create_order():
 def register():
     if "user_id" in session:
         return redirect(url_for("home"))
-
     error = None
     registration_id = ""
     if request.method == "POST":
         require_csrf_token()
         registration_id = request.form.get("registration_id", "").strip()
         password = request.form.get("password", "")
-
         if request.form.get("website", "").strip():
             return render_auth("register", "Unable to complete registration.")
         if not re.fullmatch(r"[0-9]{8}", registration_id):
@@ -923,28 +669,32 @@ def register():
         elif len(password) < 8 or len(password) > 128:
             error = "Choose a password between 8 and 128 characters."
         else:
-            try:
-                cursor = get_db().execute(
-                    """
-                    INSERT INTO users (registration_id, password_hash)
-                    VALUES (?, ?) RETURNING id
-                    """,
-                    (registration_id, generate_password_hash(password)),
-                )
-                user_id = cursor.fetchone()["id"]
-                get_db().commit()
-            except (sqlite3.IntegrityError, psycopg.IntegrityError):
+            user_id = None
+            now = int(time.time())
+            remote_addr = request.remote_addr or "unknown"
+            password_hash = generate_password_hash(password)
+            def create_user(data):
+                if any(user["registration_id"] == registration_id for user in data["users"]):
+                    return None
+                new_id = next_id(data, "users")
+                data["users"].append({
+                    "id": new_id,
+                    "registration_id": registration_id,
+                    "password_hash": password_hash,
+                })
+                data["login_events"].append({
+                    "id": next_id(data, "login_events"),
+                    "user_id": new_id,
+                    "logged_in_at": now,
+                })
+                return new_id
+            user_id = update_store(create_user)
+            if user_id is None:
                 error = "That registration ID already has an account. Try logging in."
             else:
-                get_db().execute(
-                    "INSERT INTO login_events (user_id, logged_in_at) VALUES (?, ?)",
-                    (user_id, int(time.time())),
-                )
-                get_db().commit()
                 session.clear()
                 session["user_id"] = user_id
                 return redirect(url_for("home"))
-
     return render_auth("register", error, registration_id)
 
 
@@ -952,61 +702,66 @@ def register():
 def login():
     if "user_id" in session:
         return redirect(url_for("home"))
-
     error = None
     registration_id = ""
     if request.method == "POST":
         require_csrf_token()
         registration_id = request.form.get("registration_id", "").strip()
         password = request.form.get("password", "")
-
+        captcha_answer = request.form.get("captcha_answer", "").strip()
+        expected_answer = session.pop("captcha_answer", "")
         if request.form.get("website", "").strip():
             return render_auth("login", "Unable to complete login.")
         if not re.fullmatch(r"[0-9]{8}", registration_id):
             error = "Enter your 8-digit university registration ID."
         else:
-            db = get_db()
             now = int(time.time())
             remote_addr = request.remote_addr or "unknown"
-            if login_is_rate_limited(registration_id, remote_addr, now):
+            store = read_store()
+            if login_is_rate_limited(store, registration_id, remote_addr, now):
                 error = "Too many attempts. Wait 10 minutes, then try again."
+            elif (
+                not captcha_answer.isdigit()
+                or not expected_answer
+                or not hmac.compare_digest(captcha_answer, expected_answer)
+            ):
+                update_store(
+                    lambda data: record_failed_login(
+                        data, registration_id, remote_addr, now
+                    )
+                )
+                error = "The CAPTCHA answer is incorrect. Try again."
             else:
-                user = db.execute(
-                    "SELECT id, password_hash FROM users WHERE registration_id = ?",
-                    (registration_id,),
-                ).fetchone()
+                user = next(
+                    (item for item in store["users"]
+                     if item["registration_id"] == registration_id),
+                    None,
+                )
                 if user and check_password_hash(user["password_hash"], password):
-                    db.execute(
-                        """
-                        DELETE FROM login_attempts
-                        WHERE registration_id = ? AND remote_addr = ?
-                        """,
-                        (registration_id, remote_addr),
-                    )
-                    db.execute(
-                        "INSERT INTO login_events (user_id, logged_in_at) VALUES (?, ?)",
-                        (user["id"], now),
-                    )
-                    db.commit()
+                    def record_login(data):
+                        data["login_attempts"] = [
+                            attempt for attempt in data["login_attempts"]
+                            if not (
+                                attempt["registration_id"] == registration_id
+                                and attempt["remote_addr"] == remote_addr
+                            )
+                        ]
+                        data["login_events"].append({
+                            "id": next_id(data, "login_events"),
+                            "user_id": user["id"],
+                            "logged_in_at": now,
+                        })
+                    update_store(record_login)
                     session.clear()
                     session["user_id"] = user["id"]
                     return redirect(url_for("home"))
 
-                db.execute(
-                    """
-                    INSERT INTO login_attempts
-                    (registration_id, remote_addr, attempted_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (registration_id, remote_addr, now),
+                update_store(
+                    lambda data: record_failed_login(
+                        data, registration_id, remote_addr, now
+                    )
                 )
-                db.execute(
-                    "DELETE FROM login_attempts WHERE attempted_at < ?",
-                    (now - 86400,),
-                )
-                db.commit()
                 error = "Registration ID or password is incorrect."
-
     return render_auth("login", error, registration_id)
 
 
@@ -1019,4 +774,4 @@ def logout():
     return redirect(url_for("login"))
 
 
-init_db()
+initialize_store()

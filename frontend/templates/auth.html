@@ -51,6 +51,13 @@
                        autocomplete="{{ 'current-password' if mode == 'login' else 'new-password' }}"
                        required placeholder="{{ 'Enter your password' if mode == 'login' else 'At least 8 characters' }}">
 
+                {% if mode == "login" %}
+                    <label for="captcha_answer">CAPTCHA: Solve {{ captcha_question }} = ?</label>
+                    <input id="captcha_answer" name="captcha_answer" type="number"
+                           inputmode="numeric" min="2" max="18" step="1"
+                           autocomplete="off" required placeholder="Your answer">
+                {% endif %}
+
                 <button class="auth-submit" type="submit">
                     {{ "Log in" if mode == "login" else "Create account" }}
                 </button>
@@ -63,8 +70,11 @@
                 </a>
             </p>
             <p class="auth-note">
-                Registration ID format is checked, but enrollment is not verified by the university.
-                Automatic bot checks run in the background; no CAPTCHA puzzle is shown.
+                {% if mode == "login" %}
+                    You must register your ID first. A CAPTCHA challenge is required for every login.
+                {% else %}
+                    Any 8-digit ID can be used; enrollment is not verified by the university.
+                {% endif %}
             </p>
         </section>
     </main>
